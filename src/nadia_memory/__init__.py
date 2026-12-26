@@ -7,6 +7,7 @@ from nadia_memory.kv_store import (
     byte_unshuffle,
     compress_kv_tensor,
     decompress_kv_tensor,
+    parse_llama_f16_slot,
 )
 from nadia_memory.residency import (
     MemoryReservation,
@@ -27,5 +28,6 @@ __all__ = [
     "byte_unshuffle",
     "compress_kv_tensor",
     "decompress_kv_tensor",
+    "parse_llama_f16_slot",
     "plan_residency",
 ]

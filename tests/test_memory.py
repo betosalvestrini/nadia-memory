@@ -96,3 +96,58 @@ def test_kvtc_tensor_compression_ratio_and_fidelity() -> None:
     assert stats["cosine_similarity"] >= 0.95
     recon = decompress_kv_tensor(blob)
     assert recon.shape == kv.shape
+
+
+def test_kvtc_slot_nkv2_roundtrip_on_qsgg_f16_blob(tmp_path) -> None:
+    import struct
+
+    import numpy as np
+
+    from nadia_memory import KvSessionStore, parse_llama_f16_slot
+
+    rng = np.random.default_rng(7)
+    n_cells, dim, n_slabs = 128, 128, 4  # 2 layers K + 2 layers V
+    size_row = dim * 2
+    prefix = b"qsgg" + b"\x00" * 124
+    parts = [prefix]
+    orig_slabs = []
+    for _ in range(n_slabs):
+        mat = (
+            rng.normal(0, 1, size=(n_cells, 6)).astype(np.float32)
+            @ rng.normal(0, 1, size=(6, dim)).astype(np.float32)
+        ).astype(np.float16)
+        orig_slabs.append(mat)
+        parts.append(struct.pack("<IQ", 1, size_row))
+        parts.append(mat.tobytes())
+    raw = b"".join(parts)
+
+    parsed_prefix, parsed_cells, slabs = parse_llama_f16_slot(raw)
+    assert parsed_prefix == prefix
+    assert parsed_cells == n_cells
+    assert len(slabs) == n_slabs
+
+    slot_file = tmp_path / "slot_f16.bin"
+    slot_file.write_bytes(raw)
+    store = KvSessionStore(tmp_path / "sessions")
+    stats = store.save_kvtc_slot_file(
+        "kvtc-demo", slot_file, rank_ratio=0.125, bits=4, remove_raw=True
+    )
+    assert not slot_file.exists()
+    assert stats.method.startswith("kvtc-slot(")
+    assert stats.compression_ratio >= 5.0
+
+    restored_path, dec_ms = store.restore_slot_file("kvtc-demo", tmp_path / "restored_f16.bin")
+    assert dec_ms >= 0.0
+    restored = restored_path.read_bytes()
+    assert len(restored) == len(raw)
+    assert restored[: len(prefix)] == prefix
+
+    _, _, r_slabs = parse_llama_f16_slot(restored)
+    assert len(r_slabs) == n_slabs
+    for orig, (_, _, _, d_off) in zip(orig_slabs, r_slabs, strict=True):
+        recon = np.frombuffer(
+            restored[d_off : d_off + n_cells * size_row], dtype=np.float16
+        ).reshape(n_cells, dim).astype(np.float32)
+        o32 = orig.astype(np.float32)
+        cos = float(np.sum(o32 * recon) / (np.linalg.norm(o32) * np.linalg.norm(recon)))
+        assert cos >= 0.94
