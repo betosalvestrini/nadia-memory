@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="nadia-memory Pixel-Art Shiba Inu Logo" width="180" />
+</p>
+
 # nadia-memory
 
 **N.A.D.I.A. Layer 4 (Service 4) — Memory & MoE Residency Manager**
