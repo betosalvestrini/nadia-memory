@@ -74,7 +74,7 @@ class KvSessionStore:
         session_id: str,
         raw_slot_path: Path,
         shuffle_stride: int = 2,
-        level: int = 6,
+        level: int = 1,
         remove_raw: bool = False,
     ) -> KvCompressionStats:
         """Compress a llama-server slot .bin file losslessly into <session_id>.nkv."""
