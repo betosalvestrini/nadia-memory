@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from nadia_profiler.models import HardwareProfile, MemoryBudget, StorageClass
 from pydantic import BaseModel, Field
@@ -56,6 +58,15 @@ class MemoryReservationManager:
 
     def release(self, reservation_id: str) -> None:
         self._reservations.pop(reservation_id, None)
+
+    @contextmanager
+    def hold(self, owner: str, amount_gb: float) -> Iterator[MemoryReservation]:
+        """Context manager that reserves memory and guarantees release on exit."""
+        res = self.reserve(owner, amount_gb)
+        try:
+            yield res
+        finally:
+            self.release(res.reservation_id)
 
 
 def plan_residency(

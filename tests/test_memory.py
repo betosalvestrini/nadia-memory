@@ -39,3 +39,17 @@ def test_reservation_manager() -> None:
         mgr.reserve("huge-stt", 1.5)
     mgr.release(r.reservation_id)
     assert mgr.remaining_gb == 2.5
+
+
+def test_reservation_manager_hold_context_manager() -> None:
+    mgr = MemoryReservationManager(budget_gb=2.5)
+    with mgr.hold("ocr-worker", 0.25) as res:
+        assert res.owner == "ocr-worker"
+        assert mgr.remaining_gb == 2.25
+    assert mgr.remaining_gb == 2.5
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with mgr.hold("stt-worker", 0.5):
+            assert mgr.remaining_gb == 2.0
+            raise RuntimeError("boom")
+    assert mgr.remaining_gb == 2.5
