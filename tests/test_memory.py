@@ -258,3 +258,31 @@ def test_class_lru_tracker_and_storage_throttling() -> None:
     assert plan_hdd.cpu_moe is False
     assert plan_hdd.storage_throttle_policy == "hdd_strict"
     assert plan_hdd.ubatch_size == 128
+
+
+def test_kv_session_store_zstd_nkv3_roundtrip_and_zlib_compat(tmp_path) -> None:
+    import hashlib
+
+    from nadia_memory import KvSessionStore
+
+    pytest.importorskip("zstandard")
+    raw = (b"\x01\x3c\x02\x3c\x03\x3c\x04\x3c" * 4096) + b"\x55\xaa"
+    raw_file = tmp_path / "slot_zstd.bin"
+    raw_file.write_bytes(raw)
+
+    store = KvSessionStore(tmp_path / "sessions")
+    z_stats = store.save_slot_file("sess-zstd", raw_file, compression="zstd", level=1)
+    assert "zstd(L1)" in z_stats.method
+    assert z_stats.sha256_raw == hashlib.sha256(raw).hexdigest()
+    assert (tmp_path / "sessions" / "sess-zstd.nkv").read_bytes()[:4] == b"NKV3"
+    z_out, _ = store.restore_slot_file("sess-zstd", tmp_path / "out_zstd.bin")
+    assert z_out.read_bytes() == raw
+
+    l_stats = store.save_slot_file("sess-zlib", raw_file, compression="zlib", level=1)
+    assert "zlib(L1)" in l_stats.method
+    assert (tmp_path / "sessions" / "sess-zlib.nkv").read_bytes()[:4] == b"NKV1"
+    l_out, _ = store.restore_slot_file("sess-zlib", tmp_path / "out_zlib.bin")
+    assert l_out.read_bytes() == raw
+
+    with pytest.raises(ValueError, match="Unsupported compression"):
+        store.save_slot_file("sess-bad", raw_file, compression="lz4")

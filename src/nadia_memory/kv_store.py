@@ -14,6 +14,18 @@ from pydantic import BaseModel
 
 _NKV_MAGIC = b"NKV1"
 _NKV2_MAGIC = b"NKV2"
+_NKV3_MAGIC = b"NKV3"
+_CODEC_ZLIB = 1
+_CODEC_ZSTD = 2
+
+
+def _has_zstd() -> bool:
+    try:
+        import zstandard  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
 
 
 class KvCompressionStats(BaseModel):
@@ -141,16 +153,47 @@ class KvSessionStore:
         shuffle_stride: int = 1,
         level: int = 1,
         remove_raw: bool = False,
+        compression: str = "auto",
     ) -> KvCompressionStats:
-        """Compress a llama-server slot .bin file losslessly into <session_id>.nkv."""
+        """Compress a llama-server slot .bin file losslessly into <session_id>.nkv.
+
+        Supports `compression="auto"` (prefers optional zstandard NKV3, falls back to
+        zlib NKV1), `"zstd"`, or `"zlib"`.
+        """
+        comp_mode = compression.strip().lower()
+        if comp_mode not in {"auto", "zstd", "zlib"}:
+            raise ValueError(
+                f"Unsupported compression '{compression}'. Use 'auto', 'zstd', or 'zlib'."
+            )
+        if comp_mode == "auto":
+            use_zstd = _has_zstd()
+        elif comp_mode == "zstd":
+            if not _has_zstd():
+                raise ImportError(
+                    "zstandard is required for compression='zstd'. "
+                    "Install via 'pip install nadia-memory[zstd]'."
+                )
+            use_zstd = True
+        else:
+            use_zstd = False
+
         raw_path = Path(raw_slot_path)
         raw = raw_path.read_bytes()
         sha_raw = _sha256_bytes(raw)
+        stride = max(shuffle_stride, 1)
 
         t0 = time.perf_counter()
-        shuffled = byte_shuffle(raw, stride=shuffle_stride)
-        compressed_payload = zlib.compress(shuffled, level=level)
-        header = struct.pack("<4sBQ", _NKV_MAGIC, max(shuffle_stride, 1), len(raw))
+        shuffled = byte_shuffle(raw, stride=stride)
+        if use_zstd:
+            import zstandard
+
+            compressed_payload = zstandard.ZstdCompressor(level=level).compress(shuffled)
+            header = struct.pack("<4sBBHQ", _NKV3_MAGIC, _CODEC_ZSTD, stride, 0, len(raw))
+            method = f"byte_shuffle({stride})+zstd(L{level})"
+        else:
+            compressed_payload = zlib.compress(shuffled, level=level)
+            header = struct.pack("<4sBQ", _NKV_MAGIC, stride, len(raw))
+            method = f"byte_shuffle({stride})+zlib(L{level})"
         blob = header + compressed_payload
         compress_ms = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -158,7 +201,6 @@ class KvSessionStore:
         self._nkv_path(session_id).write_bytes(blob)
 
         ratio = round(len(raw) / max(len(blob), 1), 3)
-        method = f"byte_shuffle({max(shuffle_stride, 1)})+zlib(L{level})"
         stats = KvCompressionStats(
             session_id=session_id,
             method=method,
@@ -167,7 +209,7 @@ class KvSessionStore:
             compression_ratio=ratio,
             compress_ms=compress_ms,
             sha256_raw=sha_raw,
-            shuffle_stride=max(shuffle_stride, 1),
+            shuffle_stride=stride,
         )
         self._meta_path(session_id).write_text(
             stats.model_dump_json(indent=2), encoding="utf-8"
@@ -314,14 +356,34 @@ class KvSessionStore:
             out_path.write_bytes(raw)
             return out_path, decompress_ms
 
-        if len(blob) < 13 or blob[:4] != _NKV_MAGIC:
+        if len(blob) >= 16 and blob[:4] == _NKV3_MAGIC:
+            _, codec_id, stride, _, raw_len = struct.unpack("<4sBBHQ", blob[:16])
+            t0 = time.perf_counter()
+            if codec_id == _CODEC_ZSTD:
+                try:
+                    import zstandard
+                except ImportError as exc:
+                    raise ImportError(
+                        "zstandard is required to restore NKV3 zstd session "
+                        f"'{session_id}'. Install via 'pip install nadia-memory[zstd]'."
+                    ) from exc
+                shuffled = zstandard.ZstdDecompressor().decompress(
+                    blob[16:], max_output_size=raw_len
+                )
+            elif codec_id == _CODEC_ZLIB:
+                shuffled = zlib.decompress(blob[16:])
+            else:
+                raise ValueError(f"Unsupported NKV3 codec id {codec_id} for session: {session_id}")
+            raw = byte_unshuffle(shuffled, stride=stride)
+            decompress_ms = round((time.perf_counter() - t0) * 1000, 2)
+        elif len(blob) >= 13 and blob[:4] == _NKV_MAGIC:
+            _, stride, raw_len = struct.unpack("<4sBQ", blob[:13])
+            t0 = time.perf_counter()
+            shuffled = zlib.decompress(blob[13:])
+            raw = byte_unshuffle(shuffled, stride=stride)
+            decompress_ms = round((time.perf_counter() - t0) * 1000, 2)
+        else:
             raise ValueError(f"Invalid NKV container header for session: {session_id}")
-
-        _, stride, raw_len = struct.unpack("<4sBQ", blob[:13])
-        t0 = time.perf_counter()
-        shuffled = zlib.decompress(blob[13:])
-        raw = byte_unshuffle(shuffled, stride=stride)
-        decompress_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         if len(raw) != raw_len:
             raise ValueError(
