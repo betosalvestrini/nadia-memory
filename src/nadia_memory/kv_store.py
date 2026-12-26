@@ -184,30 +184,53 @@ class KvSessionStore:
         bits: int = 4,
         level: int = 1,
         remove_raw: bool = False,
+        k_rank_ratio: float | None = None,
+        v_rank_ratio: float | None = None,
+        k_bits: int | None = None,
+        v_bits: int | None = None,
+        sink_tokens: int = 8,
+        recent_tokens: int = 64,
+        use_randomized_svd: bool = True,
     ) -> KvCompressionStats:
-        """Transform-code a real f16 llama-server slot .bin file into an NKV2 container."""
+        """Transform-code a real f16 llama-server slot .bin file into an NKV2 container.
+
+        Supports asymmetric K vs V budgets (first half of slabs = K, second half = V),
+        sink/recent token verbatim preservation (KVT2), and fast randomized SVD.
+        """
         import numpy as np
 
         raw_path = Path(raw_slot_path)
         raw = raw_path.read_bytes()
         sha_raw = _sha256_bytes(raw)
+        kr = rank_ratio if k_rank_ratio is None else k_rank_ratio
+        vr = rank_ratio if v_rank_ratio is None else v_rank_ratio
+        kb = bits if k_bits is None else k_bits
+        vb = bits if v_bits is None else v_bits
 
         t0 = time.perf_counter()
         prefix, n_cells, slabs = parse_llama_f16_slot(raw)
+        n_layers = len(slabs) // 2
         parts: list[bytes] = [
             struct.pack("<4sIII", _NKV2_MAGIC, len(prefix), n_cells, len(slabs)),
             prefix,
         ]
-        for _, ggml_type, size_row, data_off in slabs:
+        for s_idx, (_, ggml_type, size_row, data_off) in enumerate(slabs):
             dim = size_row // 2
             slab_nbytes = n_cells * size_row
+            is_key = s_idx < n_layers
             arr = (
                 np.frombuffer(raw[data_off : data_off + slab_nbytes], dtype=np.float16)
                 .reshape(n_cells, dim)
                 .astype(np.float32)
             )
             chunk, _ = compress_kv_tensor(
-                arr, rank_ratio=rank_ratio, bits=bits, zlib_level=level
+                arr,
+                rank_ratio=kr if is_key else vr,
+                bits=kb if is_key else vb,
+                zlib_level=level,
+                sink_tokens=sink_tokens,
+                recent_tokens=recent_tokens,
+                use_randomized_svd=use_randomized_svd,
             )
             parts.append(struct.pack("<IQI", ggml_type, size_row, len(chunk)))
             parts.append(chunk)
@@ -218,7 +241,13 @@ class KvSessionStore:
         self._nkv_path(session_id).write_bytes(blob)
 
         ratio = round(len(raw) / max(len(blob), 1), 3)
-        method = f"kvtc-slot(r={rank_ratio},b={bits})+zlib(L{level})"
+        if kr == vr and kb == vb:
+            method = f"kvtc-slot(r={kr},b={kb},s={sink_tokens}/{recent_tokens})+zlib(L{level})"
+        else:
+            method = (
+                f"kvtc-slot(K={kr}/{kb}b,V={vr}/{vb}b,s={sink_tokens}/{recent_tokens})"
+                f"+zlib(L{level})"
+            )
         stats = KvCompressionStats(
             session_id=session_id,
             method=method,
@@ -332,15 +361,37 @@ class KvSessionStore:
         return removed
 
 
+def _compute_pca_basis(centered: Any, rank: int, use_randomized_svd: bool) -> Any:
+    import numpy as np
+
+    n_tokens, dim = centered.shape
+    if use_randomized_svd and min(n_tokens, dim) > rank + 24:
+        oversample = 16
+        k = min(dim, rank + oversample)
+        rng = np.random.default_rng(0)
+        omega = rng.standard_normal((dim, k), dtype=np.float32)
+        y = centered @ omega
+        q_mat, _ = np.linalg.qr(y, mode="reduced")
+        b_mat = q_mat.T @ centered
+        _, _, vt = np.linalg.svd(b_mat, full_matrices=False)
+    else:
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    return vt[:rank].astype(np.float16)
+
+
 def compress_kv_tensor(
     tensor: Any,
     rank_ratio: float = 0.25,
     bits: int = 8,
     zlib_level: int = 6,
+    sink_tokens: int = 0,
+    recent_tokens: int = 0,
+    use_randomized_svd: bool = True,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Transform-coded KVTC-style tensor compression: mean-center -> PCA -> quant -> DEFLATE.
+    """Transform-coded KVTC-style tensor compression: optional sink/recent + PCA + quant + DEFLATE.
 
     Requires numpy (optional dependency). Accepts a 2D float array of shape (tokens, dim).
+    Emits `KVT2` when sink/recent rows are preserved verbatim, else `KVTC`.
     """
     import numpy as np
 
@@ -353,13 +404,32 @@ def compress_kv_tensor(
     t0 = time.perf_counter()
     n_tokens, dim = arr.shape
     raw_bytes = int(arr.nbytes)
-    rank = max(1, min(dim, n_tokens, int(round(min(dim, n_tokens) * rank_ratio))))
 
-    mean = arr.mean(axis=0, keepdims=True)
-    centered = arr - mean
-    _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    basis = vt[:rank].astype(np.float16)  # (rank, dim)
-    coords = centered @ basis.astype(np.float32).T  # (n_tokens, rank)
+    use_sink = (sink_tokens > 0 or recent_tokens > 0) and (
+        n_tokens > sink_tokens + recent_tokens + 16
+    )
+    if use_sink:
+        s_tok = max(0, sink_tokens)
+        r_tok = max(0, recent_tokens)
+        sink_arr = arr[:s_tok].astype(np.float16)
+        recent_arr = arr[n_tokens - r_tok :].astype(np.float16) if r_tok > 0 else arr[:0].astype(
+            np.float16
+        )
+        mid = arr[s_tok : n_tokens - r_tok] if r_tok > 0 else arr[s_tok:]
+    else:
+        s_tok = 0
+        r_tok = 0
+        sink_arr = arr[:0].astype(np.float16)
+        recent_arr = arr[:0].astype(np.float16)
+        mid = arr
+
+    m_tokens = mid.shape[0]
+    rank = max(1, min(dim, m_tokens, int(round(min(dim, m_tokens) * rank_ratio))))
+
+    mean = mid.mean(axis=0, keepdims=True)
+    centered = mid - mean
+    basis = _compute_pca_basis(centered, rank, use_randomized_svd=use_randomized_svd)
+    coords = centered @ basis.astype(np.float32).T  # (m_tokens, rank)
 
     c_min = float(coords.min())
     c_max = float(coords.max())
@@ -374,17 +444,38 @@ def compress_kv_tensor(
     else:
         packed_q = q.tobytes()
 
-    header = struct.pack(
-        "<4sIIIBff",
-        b"KVTC",
-        n_tokens,
-        dim,
-        rank,
-        bits,
-        c_min,
-        scale,
-    )
-    payload = mean.astype(np.float16).tobytes() + basis.tobytes() + packed_q
+    if use_sink:
+        header = struct.pack(
+            "<4sIIIIIBff",
+            b"KVT2",
+            n_tokens,
+            dim,
+            rank,
+            s_tok,
+            r_tok,
+            bits,
+            c_min,
+            scale,
+        )
+        payload = (
+            sink_arr.tobytes()
+            + recent_arr.tobytes()
+            + mean.astype(np.float16).tobytes()
+            + basis.tobytes()
+            + packed_q
+        )
+    else:
+        header = struct.pack(
+            "<4sIIIBff",
+            b"KVTC",
+            n_tokens,
+            dim,
+            rank,
+            bits,
+            c_min,
+            scale,
+        )
+        payload = mean.astype(np.float16).tobytes() + basis.tobytes() + packed_q
     blob = header + zlib.compress(payload, level=zlib_level)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -400,6 +491,8 @@ def compress_kv_tensor(
         "compression_ratio": round(raw_bytes / max(len(blob), 1), 2),
         "rank": rank,
         "bits": bits,
+        "sink_tokens": s_tok,
+        "recent_tokens": r_tok,
         "compress_ms": elapsed_ms,
         "mse": round(mse, 6),
         "cosine_similarity": round(cos_sim, 5),
@@ -407,24 +500,56 @@ def compress_kv_tensor(
 
 
 def decompress_kv_tensor(blob: bytes) -> Any:
-    """Reconstruct a float32 2D KV tensor from a KVTC-compressed byte blob."""
+    """Reconstruct a float32 2D KV tensor from a KVTC or KVT2 byte blob."""
     import numpy as np
 
-    if len(blob) < 25 or blob[:4] != b"KVTC":
-        raise ValueError("Invalid KVTC header")
-    _, n_tokens, dim, rank, bits, c_min, scale = struct.unpack("<4sIIIBff", blob[:25])
-    payload = zlib.decompress(blob[25:])
+    if len(blob) >= 33 and blob[:4] == b"KVT2":
+        _, n_tokens, dim, rank, s_tok, r_tok, bits, c_min, scale = struct.unpack(
+            "<4sIIIIIBff", blob[:33]
+        )
+        payload = zlib.decompress(blob[33:])
+        sink_nbytes = s_tok * dim * 2
+        recent_nbytes = r_tok * dim * 2
+        pos = 0
+        sink_arr = (
+            np.frombuffer(payload[pos : pos + sink_nbytes], dtype=np.float16)
+            .reshape(s_tok, dim)
+            .astype(np.float32)
+        )
+        pos += sink_nbytes
+        recent_arr = (
+            np.frombuffer(payload[pos : pos + recent_nbytes], dtype=np.float16)
+            .reshape(r_tok, dim)
+            .astype(np.float32)
+        )
+        pos += recent_nbytes
+        mid_payload = payload[pos:]
+        m_tokens = n_tokens - s_tok - r_tok
+    elif len(blob) >= 25 and blob[:4] == b"KVTC":
+        _, n_tokens, dim, rank, bits, c_min, scale = struct.unpack("<4sIIIBff", blob[:25])
+        mid_payload = zlib.decompress(blob[25:])
+        s_tok = 0
+        r_tok = 0
+        sink_arr = None
+        recent_arr = None
+        m_tokens = n_tokens
+    else:
+        raise ValueError("Invalid KVTC/KVT2 header")
 
     mean_nbytes = dim * 2
     basis_nbytes = rank * dim * 2
-    mean = np.frombuffer(payload[:mean_nbytes], dtype=np.float16).reshape(1, dim).astype(np.float32)
+    mean = (
+        np.frombuffer(mid_payload[:mean_nbytes], dtype=np.float16)
+        .reshape(1, dim)
+        .astype(np.float32)
+    )
     basis = (
-        np.frombuffer(payload[mean_nbytes : mean_nbytes + basis_nbytes], dtype=np.float16)
+        np.frombuffer(mid_payload[mean_nbytes : mean_nbytes + basis_nbytes], dtype=np.float16)
         .reshape(rank, dim)
         .astype(np.float32)
     )
-    q_bytes = payload[mean_nbytes + basis_nbytes :]
-    total_vals = n_tokens * rank
+    q_bytes = mid_payload[mean_nbytes + basis_nbytes :]
+    total_vals = m_tokens * rank
     if bits == 4:
         packed = np.frombuffer(q_bytes, dtype=np.uint8)
         hi = (packed >> 4) & 0x0F
@@ -436,5 +561,9 @@ def decompress_kv_tensor(blob: bytes) -> Any:
     else:
         q = np.frombuffer(q_bytes, dtype=np.uint8)[:total_vals]
 
-    coords = q.reshape(n_tokens, rank).astype(np.float32) * scale + c_min
-    return coords @ basis + mean
+    coords = q.reshape(m_tokens, rank).astype(np.float32) * scale + c_min
+    mid_recon = coords @ basis + mean
+    if sink_arr is None or recent_arr is None:
+        return mid_recon
+    parts = [p for p in (sink_arr, mid_recon, recent_arr) if p.shape[0] > 0]
+    return np.concatenate(parts, axis=0)

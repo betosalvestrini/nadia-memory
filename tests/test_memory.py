@@ -130,7 +130,13 @@ def test_kvtc_slot_nkv2_roundtrip_on_qsgg_f16_blob(tmp_path) -> None:
     slot_file.write_bytes(raw)
     store = KvSessionStore(tmp_path / "sessions")
     stats = store.save_kvtc_slot_file(
-        "kvtc-demo", slot_file, rank_ratio=0.125, bits=4, remove_raw=True
+        "kvtc-demo",
+        slot_file,
+        rank_ratio=0.125,
+        bits=4,
+        sink_tokens=0,
+        recent_tokens=0,
+        remove_raw=True,
     )
     assert not slot_file.exists()
     assert stats.method.startswith("kvtc-slot(")
@@ -151,3 +157,56 @@ def test_kvtc_slot_nkv2_roundtrip_on_qsgg_f16_blob(tmp_path) -> None:
         o32 = orig.astype(np.float32)
         cos = float(np.sum(o32 * recon) / (np.linalg.norm(o32) * np.linalg.norm(recon)))
         assert cos >= 0.94
+
+
+def test_kvt2_sink_recent_and_asymmetric_kvtc_slot(tmp_path) -> None:
+    import struct
+
+    import numpy as np
+
+    from nadia_memory import KvSessionStore, compress_kv_tensor, decompress_kv_tensor
+
+    rng = np.random.default_rng(19)
+    n_cells, dim, n_slabs = 256, 128, 4
+    size_row = dim * 2
+    kv = (
+        rng.normal(0, 1, size=(n_cells, 6)).astype(np.float32)
+        @ rng.normal(0, 1, size=(6, dim)).astype(np.float32)
+    ).astype(np.float16).astype(np.float32)
+
+    blob, stats = compress_kv_tensor(
+        kv,
+        rank_ratio=0.125,
+        bits=4,
+        sink_tokens=8,
+        recent_tokens=32,
+        use_randomized_svd=True,
+    )
+    assert blob[:4] == b"KVT2"
+    assert stats["sink_tokens"] == 8 and stats["recent_tokens"] == 32
+    recon = decompress_kv_tensor(blob)
+    assert np.allclose(recon[:8], kv[:8], atol=1e-2)
+    assert np.allclose(recon[-32:], kv[-32:], atol=1e-2)
+
+    prefix = b"qsgg" + b"\x00" * 60
+    parts = [prefix]
+    for _ in range(n_slabs):
+        parts.append(struct.pack("<IQ", 1, size_row))
+        parts.append(kv.astype(np.float16).tobytes())
+    raw_file = tmp_path / "asym_f16.bin"
+    raw_file.write_bytes(b"".join(parts))
+
+    store = KvSessionStore(tmp_path / "sessions")
+    s_stats = store.save_kvtc_slot_file(
+        "asym-demo",
+        raw_file,
+        k_rank_ratio=0.5,
+        v_rank_ratio=0.25,
+        k_bits=8,
+        v_bits=4,
+        sink_tokens=8,
+        recent_tokens=32,
+    )
+    assert "K=0.5/8b,V=0.25/4b" in s_stats.method
+    out_path, _ = store.restore_slot_file("asym-demo", tmp_path / "asym_restored.bin")
+    assert len(out_path.read_bytes()) == raw_file.stat().st_size
