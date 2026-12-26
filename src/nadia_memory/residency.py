@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Literal
 
 from nadia_profiler.models import HardwareProfile, MemoryBudget, StorageClass
 from pydantic import BaseModel, Field
@@ -15,8 +16,12 @@ class ResidencyPlan(BaseModel):
 
     use_mmap: bool = True
     use_mlock: bool = False
+    cpu_moe: bool = False
+    n_cpu_moe: int | None = None
     moe_cache_mib: int | None = None
     moe_cache_cpu_share: float | None = None
+    storage_throttle_policy: Literal["none", "sata_conservative", "hdd_strict"] = "none"
+    ubatch_size: int | None = None
     admitted: bool = True
     reason: str
     warnings: list[str] = Field(default_factory=list)
@@ -83,6 +88,10 @@ def plan_residency(
     use_mlock = False
     moe_cache_mib: int | None = None
     moe_cache_cpu_share: float | None = None
+    cpu_moe = False
+    n_cpu_moe: int | None = None
+    storage_throttle_policy: Literal["none", "sata_conservative", "hdd_strict"] = "none"
+    ubatch_size: int | None = None
     admitted = active_ram_gb <= profile.total_ram_gb * 0.90
 
     if not admitted:
@@ -95,18 +104,23 @@ def plan_residency(
         # Never lock memory for MoE models larger than RAM; OS mmap paging handles cold experts.
         use_mlock = False
         if profile.storage_class == StorageClass.HDD:
+            storage_throttle_policy = "hdd_strict"
+            ubatch_size = 128
             warnings.append("MoE model backed by HDD: expect severe stalls on cold-expert reads.")
         elif profile.storage_class == StorageClass.SATA_SSD:
+            storage_throttle_policy = "sata_conservative"
+            ubatch_size = 256
             warnings.append("MoE model backed by SATA SSD: cold-expert reads slower than NVMe.")
 
         if gpu_layers > 0:
-            # ik_llama.cpp --moe-cache-cpu-share only activates alongside --moe-cache-mib.
+            # Keep MoE expert FFNs on CPU/mmap while offloading attention/shared layers + hot cache.
+            cpu_moe = True
             cache_gb = max(min(budget.active_weights_gb * 0.5, 4.0), 0.5)
             moe_cache_mib = int(cache_gb * 1024)
             moe_cache_cpu_share = 0.75
             reason = (
-                f"MoE mmap residency with GPU expert cache ({moe_cache_mib} MiB, "
-                "cpu_share=0.75)."
+                f"MoE hybrid mmap residency (--cpu-moe + GPU attention + {moe_cache_mib} MiB "
+                "expert cache, cpu_share=0.75)."
             )
         else:
             reason = (
@@ -125,8 +139,12 @@ def plan_residency(
     return ResidencyPlan(
         use_mmap=use_mmap,
         use_mlock=use_mlock,
+        cpu_moe=cpu_moe,
+        n_cpu_moe=n_cpu_moe,
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
+        storage_throttle_policy=storage_throttle_policy,
+        ubatch_size=ubatch_size,
         admitted=admitted,
         reason=reason,
         warnings=warnings,

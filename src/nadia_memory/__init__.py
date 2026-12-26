@@ -9,6 +9,7 @@ from nadia_memory.kv_store import (
     decompress_kv_tensor,
     parse_llama_f16_slot,
 )
+from nadia_memory.moe_telemetry import ClassLruTracker, MoeCacheTelemetry
 from nadia_memory.residency import (
     MemoryReservation,
     MemoryReservationManager,
@@ -19,10 +20,12 @@ from nadia_memory.residency import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "ClassLruTracker",
     "KvCompressionStats",
     "KvSessionStore",
     "MemoryReservation",
     "MemoryReservationManager",
+    "MoeCacheTelemetry",
     "ResidencyPlan",
     "byte_shuffle",
     "byte_unshuffle",

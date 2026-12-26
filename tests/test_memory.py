@@ -210,3 +210,51 @@ def test_kvt2_sink_recent_and_asymmetric_kvtc_slot(tmp_path) -> None:
     assert "K=0.5/8b,V=0.25/4b" in s_stats.method
     out_path, _ = store.restore_slot_file("asym-demo", tmp_path / "asym_restored.bin")
     assert len(out_path.read_bytes()) == raw_file.stat().st_size
+
+
+def test_class_lru_tracker_and_storage_throttling() -> None:
+    import os
+
+    from nadia_memory import ClassLruTracker
+
+    tracker = ClassLruTracker(storage_class=StorageClass.SATA_SSD, capacity_experts=2)
+    assert tracker.record_expert_access(0, 1) is False
+    assert tracker.record_expert_access(0, 2) is False
+    assert tracker.record_expert_access(0, 1) is True
+    assert tracker.record_expert_access(0, 3) is False  # evicts (0, 2)
+    assert tracker.record_expert_access(0, 2) is False
+    assert tracker.class_lru_hit_rate == 0.2
+
+    assert tracker.classify_pressure(20.0) == ("ok", None)
+    assert tracker.classify_pressure(100.0) == ("elevated", 256)
+    assert tracker.classify_pressure(220.0) == ("throttled", 256)
+
+    tel = tracker.sample_process(os.getpid())
+    assert tel.backend_pid == os.getpid()
+    assert tel.rss_gib is not None and tel.rss_gib > 0
+
+    profile_sata = simulate_profile(16, StorageClass.SATA_SSD, channels=2, os_name="windows")
+    plan_sata = plan_residency(
+        profile_sata,
+        compute_memory_budget(profile_sata),
+        disk_gb=10.5,
+        active_ram_gb=6.5,
+        is_moe=True,
+        gpu_layers=99,
+    )
+    assert plan_sata.cpu_moe is True
+    assert plan_sata.storage_throttle_policy == "sata_conservative"
+    assert plan_sata.ubatch_size == 256
+
+    profile_hdd = simulate_profile(16, StorageClass.HDD, channels=1, os_name="linux")
+    plan_hdd = plan_residency(
+        profile_hdd,
+        compute_memory_budget(profile_hdd),
+        disk_gb=19.0,
+        active_ram_gb=8.5,
+        is_moe=True,
+        gpu_layers=0,
+    )
+    assert plan_hdd.cpu_moe is False
+    assert plan_hdd.storage_throttle_policy == "hdd_strict"
+    assert plan_hdd.ubatch_size == 128
