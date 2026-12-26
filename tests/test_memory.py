@@ -286,3 +286,80 @@ def test_kv_session_store_zstd_nkv3_roundtrip_and_zlib_compat(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported compression"):
         store.save_slot_file("sess-bad", raw_file, compression="lz4")
+
+
+def test_kv_session_store_atomic_writes_progress_cancel_and_recovery(tmp_path) -> None:
+    import struct
+    import threading
+
+    import numpy as np
+
+    from nadia_memory import KvSessionStore, SessionSaveCancelled
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    stale_tmp = sessions_dir / "orphan.nkv.tmp.1234.deadbeef"
+    stale_tmp.write_bytes(b"partial")
+
+    store = KvSessionStore(sessions_dir)
+    assert store.cleanup_stale_tmp_files() == 1
+    assert not stale_tmp.exists()
+
+    rng = np.random.default_rng(19)
+    n_cells, dim, n_slabs = 96, 128, 4
+    size_row = dim * 2
+    parts = [b"qsgg" + b"\x00" * 60]
+    for _ in range(n_slabs):
+        mat = (
+            rng.normal(0, 1, size=(n_cells, 4)).astype(np.float32)
+            @ rng.normal(0, 1, size=(4, dim)).astype(np.float32)
+        ).astype(np.float16)
+        parts.append(struct.pack("<IQ", 1, size_row))
+        parts.append(mat.tobytes())
+    raw_file = tmp_path / "atomic_f16.bin"
+    raw_file.write_bytes(b"".join(parts))
+
+    progress_events: list[float] = []
+
+    def _on_prog(p: float, _stage: str) -> None:
+        progress_events.append(p)
+
+    stats = store.save_kvtc_slot_file(
+        "atomic-ok",
+        raw_file,
+        k_rank_ratio=0.5,
+        v_rank_ratio=0.25,
+        k_bits=4,
+        v_bits=4,
+        sink_tokens=8,
+        recent_tokens=32,
+        progress_cb=_on_prog,
+    )
+    assert stats.compression_ratio > 1.0
+    assert progress_events and progress_events[-1] == 1.0
+    assert progress_events == sorted(progress_events)
+    assert list(sessions_dir.glob("*.tmp.*")) == []
+
+    # Cancellation before completion leaves no partial .nkv or .meta.json files.
+    cancel = threading.Event()
+
+    def _cancel_mid(p: float, _stage: str) -> None:
+        if p >= 0.25:
+            cancel.set()
+
+    with pytest.raises(SessionSaveCancelled):
+        store.save_kvtc_slot_file(
+            "atomic-cancelled",
+            raw_file,
+            k_rank_ratio=0.5,
+            v_rank_ratio=0.25,
+            k_bits=4,
+            v_bits=4,
+            sink_tokens=8,
+            recent_tokens=32,
+            progress_cb=_cancel_mid,
+            cancel_event=cancel,
+        )
+    assert not (sessions_dir / "atomic-cancelled.nkv").exists()
+    assert not (sessions_dir / "atomic-cancelled.meta.json").exists()
+    assert list(sessions_dir.glob("*.tmp.*")) == []

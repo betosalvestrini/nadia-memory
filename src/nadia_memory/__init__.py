@@ -3,6 +3,7 @@
 from nadia_memory.kv_store import (
     KvCompressionStats,
     KvSessionStore,
+    SessionSaveCancelled,
     byte_shuffle,
     byte_unshuffle,
     compress_kv_tensor,
@@ -23,6 +24,7 @@ __all__ = [
     "ClassLruTracker",
     "KvCompressionStats",
     "KvSessionStore",
+    "SessionSaveCancelled",
     "MemoryReservation",
     "MemoryReservationManager",
     "MoeCacheTelemetry",

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
+import threading
 import time
+import uuid
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +21,27 @@ _NKV2_MAGIC = b"NKV2"
 _NKV3_MAGIC = b"NKV3"
 _CODEC_ZLIB = 1
 _CODEC_ZSTD = 2
+
+
+class SessionSaveCancelled(RuntimeError):
+    """Raised when an in-flight KV session save/compression job is cancelled."""
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes via a sibling temp file and os.replace()."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a sibling temp file and os.replace()."""
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _has_zstd() -> bool:
@@ -146,6 +171,20 @@ class KvSessionStore:
     def _meta_path(self, session_id: str) -> Path:
         return self.base_dir / f"{session_id}.meta.json"
 
+    def cleanup_stale_tmp_files(self) -> int:
+        """Remove orphaned *.tmp.* files left behind by interrupted atomic writes."""
+        if not self.base_dir.exists():
+            return 0
+        removed = 0
+        for candidate in self.base_dir.glob("*.tmp.*"):
+            if candidate.is_file():
+                try:
+                    candidate.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
+
     def save_slot_file(
         self,
         session_id: str,
@@ -154,11 +193,13 @@ class KvSessionStore:
         level: int = 1,
         remove_raw: bool = False,
         compression: str = "auto",
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> KvCompressionStats:
         """Compress a llama-server slot .bin file losslessly into <session_id>.nkv.
 
         Supports `compression="auto"` (prefers optional zstandard NKV3, falls back to
-        zlib NKV1), `"zstd"`, or `"zlib"`.
+        zlib NKV1), `"zstd"`, or `"zlib"`. Writes atomically via temp file + replace.
         """
         comp_mode = compression.strip().lower()
         if comp_mode not in {"auto", "zstd", "zlib"}:
@@ -177,10 +218,18 @@ class KvSessionStore:
         else:
             use_zstd = False
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise SessionSaveCancelled(f"Session save cancelled before read: {session_id}")
+        if progress_cb is not None:
+            progress_cb(0.1, "reading")
+
         raw_path = Path(raw_slot_path)
         raw = raw_path.read_bytes()
         sha_raw = _sha256_bytes(raw)
         stride = max(shuffle_stride, 1)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise SessionSaveCancelled(f"Session save cancelled before compress: {session_id}")
 
         t0 = time.perf_counter()
         shuffled = byte_shuffle(raw, stride=stride)
@@ -197,8 +246,13 @@ class KvSessionStore:
         blob = header + compressed_payload
         compress_ms = round((time.perf_counter() - t0) * 1000, 2)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise SessionSaveCancelled(f"Session save cancelled before write: {session_id}")
+        if progress_cb is not None:
+            progress_cb(0.8, "writing")
+
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        self._nkv_path(session_id).write_bytes(blob)
+        _atomic_write_bytes(self._nkv_path(session_id), blob)
 
         ratio = round(len(raw) / max(len(blob), 1), 3)
         stats = KvCompressionStats(
@@ -211,11 +265,11 @@ class KvSessionStore:
             sha256_raw=sha_raw,
             shuffle_stride=stride,
         )
-        self._meta_path(session_id).write_text(
-            stats.model_dump_json(indent=2), encoding="utf-8"
-        )
+        _atomic_write_text(self._meta_path(session_id), stats.model_dump_json(indent=2))
         if remove_raw:
             raw_path.unlink(missing_ok=True)
+        if progress_cb is not None:
+            progress_cb(1.0, "done")
         return stats
 
     def save_kvtc_slot_file(
@@ -233,13 +287,21 @@ class KvSessionStore:
         sink_tokens: int = 8,
         recent_tokens: int = 64,
         use_randomized_svd: bool = True,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> KvCompressionStats:
         """Transform-code a real f16 llama-server slot .bin file into an NKV2 container.
 
         Supports asymmetric K vs V budgets (first half of slabs = K, second half = V),
-        sink/recent token verbatim preservation (KVT2), and fast randomized SVD.
+        sink/recent token verbatim preservation (KVT2), fast randomized SVD, cooperative
+        cancellation, progress callbacks, and atomic writes.
         """
         import numpy as np
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise SessionSaveCancelled(f"KVT2 save cancelled before read: {session_id}")
+        if progress_cb is not None:
+            progress_cb(0.05, "reading")
 
         raw_path = Path(raw_slot_path)
         raw = raw_path.read_bytes()
@@ -252,11 +314,16 @@ class KvSessionStore:
         t0 = time.perf_counter()
         prefix, n_cells, slabs = parse_llama_f16_slot(raw)
         n_layers = len(slabs) // 2
+        total_slabs = max(len(slabs), 1)
         parts: list[bytes] = [
             struct.pack("<4sIII", _NKV2_MAGIC, len(prefix), n_cells, len(slabs)),
             prefix,
         ]
         for s_idx, (_, ggml_type, size_row, data_off) in enumerate(slabs):
+            if cancel_event is not None and cancel_event.is_set():
+                raise SessionSaveCancelled(
+                    f"KVT2 save cancelled at slab {s_idx}/{total_slabs}: {session_id}"
+                )
             dim = size_row // 2
             slab_nbytes = n_cells * size_row
             is_key = s_idx < n_layers
@@ -276,11 +343,19 @@ class KvSessionStore:
             )
             parts.append(struct.pack("<IQI", ggml_type, size_row, len(chunk)))
             parts.append(chunk)
+            if progress_cb is not None:
+                progress_cb(
+                    round(0.05 + 0.90 * ((s_idx + 1) / total_slabs), 4),
+                    f"compressing_slab_{s_idx + 1}_of_{total_slabs}",
+                )
         blob = b"".join(parts)
         compress_ms = round((time.perf_counter() - t0) * 1000, 2)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise SessionSaveCancelled(f"KVT2 save cancelled before write: {session_id}")
+
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        self._nkv_path(session_id).write_bytes(blob)
+        _atomic_write_bytes(self._nkv_path(session_id), blob)
 
         ratio = round(len(raw) / max(len(blob), 1), 3)
         if kr == vr and kb == vb:
@@ -300,11 +375,11 @@ class KvSessionStore:
             sha256_raw=sha_raw,
             shuffle_stride=0,
         )
-        self._meta_path(session_id).write_text(
-            stats.model_dump_json(indent=2), encoding="utf-8"
-        )
+        _atomic_write_text(self._meta_path(session_id), stats.model_dump_json(indent=2))
         if remove_raw:
             raw_path.unlink(missing_ok=True)
+        if progress_cb is not None:
+            progress_cb(1.0, "done")
         return stats
 
     def restore_slot_file(
