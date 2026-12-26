@@ -1,5 +1,13 @@
-"""N.A.D.I.A. Layer 4 (Service 4): Memory & MoE Residency Manager."""
+"""N.A.D.I.A. Layer 4 (Service 4): Memory, MoE Residency & KV Session Persistence."""
 
+from nadia_memory.kv_store import (
+    KvCompressionStats,
+    KvSessionStore,
+    byte_shuffle,
+    byte_unshuffle,
+    compress_kv_tensor,
+    decompress_kv_tensor,
+)
 from nadia_memory.residency import (
     MemoryReservation,
     MemoryReservationManager,
@@ -10,8 +18,14 @@ from nadia_memory.residency import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "KvCompressionStats",
+    "KvSessionStore",
     "MemoryReservation",
     "MemoryReservationManager",
     "ResidencyPlan",
+    "byte_shuffle",
+    "byte_unshuffle",
+    "compress_kv_tensor",
+    "decompress_kv_tensor",
     "plan_residency",
 ]

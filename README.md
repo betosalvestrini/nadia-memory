@@ -54,6 +54,23 @@ print("Remaining after OCR exit:", mgr.remaining_gb, "GB")
 mgr.release(llm_res.reservation_id)
 ```
 
+## KV-Cache Session Persistence & Compression (Phase 2)
+
+```python
+from pathlib import Path
+from nadia_memory import KvSessionStore, compress_kv_tensor, decompress_kv_tensor
+
+# 1. Lossless byte-shuffled DEFLATE store for llama-server slot .bin files
+store = KvSessionStore(Path("./kv_sessions"))
+stats = store.save_slot_file("session-1", Path("./kv_slots/slot0.bin"), remove_raw=True)
+print(f"Ratio: {stats.compression_ratio}x | SHA-256: {stats.sha256_raw[:12]}")
+restored_path, dec_ms = store.restore_slot_file("session-1", Path("./kv_slots/slot0.bin"))
+
+# 2. Optional numpy KVTC-style PCA + int4/int8 + DEFLATE tensor codec
+# blob, t_stats = compress_kv_tensor(kv_matrix, rank_ratio=0.25, bits=4)
+# recon = decompress_kv_tensor(blob)
+```
+
 ## Key Public API
 
 | Symbol | Purpose |
