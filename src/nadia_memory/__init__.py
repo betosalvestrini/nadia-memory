@@ -18,7 +18,7 @@ from nadia_memory.residency import (
     plan_residency,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ClassLruTracker",

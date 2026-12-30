@@ -33,13 +33,16 @@ class MemoryReservation(BaseModel):
     reservation_id: str
     owner: str
     reserved_gb: float = Field(gt=0)
+    vram_gb: float = Field(default=0.0, ge=0)
+    pinned: bool = False
 
 
 class MemoryReservationManager:
-    """Simple in-process reservation tracker enforcing a total safe RAM budget."""
+    """In-process reservation tracker enforcing safe RAM (and optional VRAM) budgets."""
 
-    def __init__(self, budget_gb: float) -> None:
+    def __init__(self, budget_gb: float, vram_budget_gb: float | None = None) -> None:
         self.budget_gb = budget_gb
+        self.vram_budget_gb = vram_budget_gb
         self._reservations: dict[str, MemoryReservation] = {}
 
     @property
@@ -50,14 +53,52 @@ class MemoryReservationManager:
     def remaining_gb(self) -> float:
         return round(max(self.budget_gb - self.used_gb, 0.0), 3)
 
-    def reserve(self, owner: str, amount_gb: float) -> MemoryReservation:
+    @property
+    def used_vram_gb(self) -> float:
+        return round(sum(r.vram_gb for r in self._reservations.values()), 3)
+
+    @property
+    def remaining_vram_gb(self) -> float | None:
+        if self.vram_budget_gb is None:
+            return None
+        return round(max(self.vram_budget_gb - self.used_vram_gb, 0.0), 3)
+
+    def can_fit(self, ram_gb: float, vram_gb: float = 0.0) -> bool:
+        if ram_gb > self.remaining_gb:
+            return False
+        if self.vram_budget_gb is not None and vram_gb > (self.remaining_vram_gb or 0.0):
+            return False
+        return True
+
+    def list_reservations(self) -> list[MemoryReservation]:
+        return list(self._reservations.values())
+
+    def reserve(
+        self,
+        owner: str,
+        amount_gb: float,
+        *,
+        vram_gb: float = 0.0,
+        pinned: bool = False,
+    ) -> MemoryReservation:
         if amount_gb > self.remaining_gb:
             raise MemoryError(
                 f"Cannot reserve {amount_gb:.2f} GB for '{owner}': "
                 f"only {self.remaining_gb:.2f} GB remaining in budget."
             )
+        if self.vram_budget_gb is not None and vram_gb > (self.remaining_vram_gb or 0.0):
+            raise MemoryError(
+                f"Cannot reserve {vram_gb:.2f} GB VRAM for '{owner}': "
+                f"only {self.remaining_vram_gb:.2f} GB VRAM remaining."
+            )
         rid = f"res-{uuid.uuid4().hex[:8]}"
-        entry = MemoryReservation(reservation_id=rid, owner=owner, reserved_gb=amount_gb)
+        entry = MemoryReservation(
+            reservation_id=rid,
+            owner=owner,
+            reserved_gb=amount_gb,
+            vram_gb=max(vram_gb, 0.0),
+            pinned=pinned,
+        )
         self._reservations[rid] = entry
         return entry
 
@@ -65,9 +106,16 @@ class MemoryReservationManager:
         self._reservations.pop(reservation_id, None)
 
     @contextmanager
-    def hold(self, owner: str, amount_gb: float) -> Iterator[MemoryReservation]:
+    def hold(
+        self,
+        owner: str,
+        amount_gb: float,
+        *,
+        vram_gb: float = 0.0,
+        pinned: bool = False,
+    ) -> Iterator[MemoryReservation]:
         """Context manager that reserves memory and guarantees release on exit."""
-        res = self.reserve(owner, amount_gb)
+        res = self.reserve(owner, amount_gb, vram_gb=vram_gb, pinned=pinned)
         try:
             yield res
         finally:
@@ -130,6 +178,8 @@ def plan_residency(
     else:
         fits_for_mlock = disk_gb <= profile.available_ram_gb * 0.85
         use_mlock = bool(budget.allow_mlock and fits_for_mlock)
+        if profile.ram_tier.value == "4gb" and ubatch_size is None:
+            ubatch_size = 256
         reason = (
             "Dense model pinned via mlock + mmap."
             if use_mlock

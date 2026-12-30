@@ -78,6 +78,7 @@ class ClassLruTracker:
         self._hits = 0
         self._misses = 0
         self._last_pid: int | None = None
+        self._cached_proc: psutil.Process | None = None
         self._last_read_bytes: int | None = None
         self._last_sample_ts: float | None = None
 
@@ -129,7 +130,29 @@ class ClassLruTracker:
             )
 
         now = time.perf_counter()
-        rss_bytes, read_bytes = _proc_tree_rss_and_io(backend_pid)
+        if self._last_pid != backend_pid or self._cached_proc is None:
+            try:
+                self._cached_proc = psutil.Process(backend_pid)
+            except psutil.Error:
+                self._cached_proc = None
+        rss_bytes = 0
+        read_bytes: int | None = None
+        if self._cached_proc is not None:
+            try:
+                procs = [self._cached_proc, *self._cached_proc.children(recursive=True)]
+                for proc in procs:
+                    try:
+                        rss_bytes += proc.memory_info().rss
+                    except psutil.Error:
+                        pass
+                    try:
+                        io = proc.io_counters()
+                        read_bytes = (read_bytes or 0) + int(io.read_bytes)
+                    except (psutil.Error, AttributeError, OSError):
+                        pass
+            except psutil.Error:
+                self._cached_proc = None
+                rss_bytes, read_bytes = _proc_tree_rss_and_io(backend_pid)
         disk_read_mb_s = 0.0
         read_delta = 0
 
